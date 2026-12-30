@@ -1,21 +1,25 @@
 """
 End-to-end single-file malware-family classifier.
 
-Pipeline (mirrors your bulk C++ / Python scripts, but for one .dex at a time,
-entirely in memory -- no intermediate files written to disk):
+Pipeline -- verified against your actual scripts (all_in_one_classify_ransomware.sh,
+make_baksmali_for_apk.sh, n_gram_k_for_one_folder_apk.py,
+make_dataframe_k_for_one_folder_apk.py, cnn_classify_ransomware.py), for one
+.dex/.apk at a time, entirely in memory -- no intermediate files written to disk:
 
-  1. baksmali dump                 (your PowerShell one-liner, "dump" mode)
-  2. assemblyToOP.cpp   equivalent -> extract 2-hex-char "opcode" per dump line
-  3. oPToNGram.cpp      equivalent -> sliding window of 5 opcodes ("five-grams")
-  4. NGramToFrequency.cpp equiv.   -> top 50,000 five-grams by frequency, THIS file
-  5. FrequencyCSV.cpp   equivalent -> look those up against the 10,000-column
-                                      "integrated" reference (integrate_file.txt)
-  6. featureImportance.py equiv.   -> reduce to the trained model's 1000 columns
-  7. Keras CNN (best_model.h5)     -> scale + predict, print predicted family
-                                      + confidence. Class order: see
-                                      CLASS_LABELS below -- it MUST match
-                                      training order, since the .h5 file
-                                      itself has no label names stored.
+  1. baksmali dump          (make_baksmali_for_apk.sh: `java -jar baksmali.jar dump <dex>`)
+  2. opcode extraction       (n_gram_k_for_one_folder_apk.py: ONLY lines inside the
+                              'code_item section' block of the dump; byte pulled via
+                              line.split('|')[0].split(':')[1].split(' ')[1][:2])
+  3. five-grams              (n_gram_k_for_one_folder_apk.py: nltk.ngrams(..., 5),
+                              SPACE-joined -- e.g. "16 6e 22 70 6e". No frequency
+                              truncation -- every unique five-gram is kept.)
+  4. reduce to trained columns (make_dataframe_k_for_one_folder_apk.py: looked up
+                              directly against the SAME ~1000 column names used for
+                              training -- no separate larger intermediate reference set)
+  5. Keras CNN (best_model.h5) (cnn_classify_ransomware.py: StandardScaler + predict)
+                              Class order: see CLASS_LABELS below -- it MUST match
+                              training order, since the .h5 file itself has no
+                              label names stored.
 
 ------------------------------------------------------------------------------
 IMPORTANT ONE-TIME SETUP
@@ -27,9 +31,6 @@ columns + a trailing `label` column). Run this once:
     python classify_dex.py --fit-scaler "D:\\importance_1000.csv" \\
                             --scaler-out "D:\\scaler.joblib" \\
                             --fit-scaler-columns-out "D:\\top1000_columns.json"
-
-(The old --extract-columns flag is still here for the previous model's
-fiveGram_matrix_top1000.csv format, but isn't what you want for this one.)
 
 After that, normal usage is just:
 
@@ -46,7 +47,6 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
-from pathlib import Path
 
 # Quiets TensorFlow's default startup noise (CPU optimization notices etc.)
 # on stdout/stderr -- purely cosmetic, doesn't affect anything functional.
@@ -64,22 +64,18 @@ from tensorflow.keras.models import load_model
 # hardcoded Windows paths for local/manual testing only.
 # ------------------------------------------------------------------
 BAKSMALI_JAR = os.environ.get("BAKSMALI_JAR", r"D:\baksmali-2.5.2-2771eae0-fat.jar")
-INTEGRATED_FIVEGRAMS_FILE = os.environ.get(
-    "INTEGRATED_FIVEGRAMS_FILE", r"D:\integrate_file.txt"
-)  # top 10,000 5-grams, built by integratedFrequencies.cpp
 TOP1000_COLUMNS_FILE = os.environ.get(
     "TOP1000_COLUMNS_FILE", r"D:\top1000_columns.json"
-)  # produced by --extract-columns (see module docstring above)
+)  # produced by --fit-scaler (see module docstring above)
 MODEL_BUNDLE_PATH = os.environ.get("MODEL_BUNDLE_PATH", r"D:\best_model.h5")
 SCALER_PATH = os.environ.get("SCALER_PATH", r"D:\scaler.joblib")  # produced by --fit-scaler
 
-TOP_N_PER_FILE = 50_000   # matches NGramToFrequency.cpp's topN
-NUM_FEATURES = 1000       # confirmed from the model's InputLayer: batch_shape (None, 1000, 1)
+NUM_FEATURES = 1000  # confirmed from the model's InputLayer: batch_shape (None, 1000, 1)
 
 # Fixed index -> class name mapping. The Keras .h5 model has no equivalent
-# to the old joblib bundle's LabelEncoder -- Keras only knows the output
-# layer is 5-wide, not what each index means. This order MUST match
-# whatever order the labels were in during training.
+# to a LabelEncoder -- Keras only knows the output layer is 5-wide, not
+# what each index means. This order MUST match whatever order the labels
+# were in during training.
 #
 # Corrected 2026 -- the originally-assumed order ("Benign", "SMS",
 # "Banking", "Riskware", "Adware") was producing mismatched predictions
@@ -107,8 +103,7 @@ def extract_dex_from_apk(apk_path: str) -> str:
 
     NOTE: this only looks at classes.dex, the app's primary/main dex.
     Multidex apps (classes2.dex, classes3.dex, ...) are not combined --
-    this is a deliberate simplification, not an oversight. Extend this if
-    you need coverage across all dex entries in a multidex APK.
+    this is a deliberate simplification, not an oversight.
     """
     with zipfile.ZipFile(apk_path, "r") as zf:
         if "classes.dex" not in zf.namelist():
@@ -125,7 +120,8 @@ def extract_dex_from_apk(apk_path: str) -> str:
 # 1. baksmali dump
 # ------------------------------------------------------------------
 def run_baksmali_dump(dex_path: str, baksmali_jar: str = BAKSMALI_JAR) -> str:
-    """Equivalent of: java -jar baksmali.jar dump <dex> > out.txt
+    """Equivalent of make_baksmali_for_apk.sh's:
+       java -jar baksmali.jar dump <dex> >> out.txt
     Returns the dump text directly, no file written."""
     result = subprocess.run(
         ["java", "-jar", baksmali_jar, "dump", str(dex_path)],
@@ -139,38 +135,50 @@ def run_baksmali_dump(dex_path: str, baksmali_jar: str = BAKSMALI_JAR) -> str:
 
 
 # ------------------------------------------------------------------
-# 2. dump text -> opcode stream   (assemblyToOP.cpp equivalent)
+# 2. dump text -> opcode stream
+#    Faithful port of n_gram_k_for_one_folder_apk.py's per-file loop.
 # ------------------------------------------------------------------
 def extract_opcodes(dump_text: str) -> list[str]:
     """
-    assemblyToOP.cpp keeps only lines where line[6] == ':' (the fixed-width
-    "dump" offset column) and takes the two hex characters at positions 8-9
-    -- i.e. the first byte value shown on that line -- as the "opcode".
-    Replicated verbatim here, just operating on an in-memory string instead
-    of a UTF-16 file on disk.
+    Only lines within the 'code_item section' block of the dump are
+    considered -- extraction stops at the next '...item section' marker.
+    Byte extraction: line.split('|')[0].split(':')[1].split(' ')[1][:2]
+    Malformed lines (section headers, blank lines, anything not matching
+    that shape) are silently skipped, exactly as the original script's
+    bare `except: pass` does.
     """
-    opcodes = []
-    # strip a leading BOM if present, since we skip the UTF-16-with-BOM
-    # round trip that Windows' `>` redirection was doing in your original flow
-    if dump_text and dump_text[0] == "\ufeff":
-        dump_text = dump_text[1:]
+    opcodes: list[str] = []
+    start_point = False
+    max_line_idx = sys.maxsize
 
-    for line in dump_text.splitlines():
-        if line.endswith("\r"):
-            line = line[:-1]
-        if len(line) > 9 and line[6] == ":":
-            opcodes.append(line[8:10])
+    for idx, line in enumerate(dump_text.splitlines()):
+        if "code_item section" in line or start_point:
+            if max_line_idx > idx:
+                max_line_idx = idx
+            start_point = True
+            try:
+                split_data = line.split("|")
+                opcode = split_data[0].split(":")
+                final = opcode[1].split(" ")[1][:2]
+                opcodes.append(final)
+            except Exception:
+                pass
+
+        if "item section" in line and idx > max_line_idx:
+            break
+
     return opcodes
 
 
 # ------------------------------------------------------------------
-# 3. opcode stream -> five-grams   (oPToNGram.cpp equivalent)
+# 3. opcode stream -> five-grams
 # ------------------------------------------------------------------
 def build_fivegrams(opcodes: list[str]) -> list[str]:
     """
-    Sliding window of 5 consecutive opcodes, comma-joined, e.g. '5a,ff,00,55,6e'.
-    Matches oPToNGram.cpp exactly: only complete 5-windows are emitted (no
-    padded/partial windows at the tail).
+    Sliding window of 5 consecutive opcodes, SPACE-joined (matches
+    n_gram_k_for_one_folder_apk.py's `' '.join(...)`, and importance_1000
+    .csv's own column-header format -- e.g. '16 6e 22 70 6e'). Only
+    complete 5-windows are emitted, same as nltk.ngrams' default.
     """
     fivegrams = []
     window: list[str] = []
@@ -179,50 +187,23 @@ def build_fivegrams(opcodes: list[str]) -> list[str]:
         if len(window) > 5:
             window.pop(0)
         if len(window) == 5:
-            fivegrams.append(",".join(window))
+            fivegrams.append(" ".join(window))
     return fivegrams
 
 
 # ------------------------------------------------------------------
-# 4. five-grams -> top 50,000 frequency map for THIS file
-#    (NGramToFrequency.cpp equivalent)
+# 4. five-grams -> frequency map for THIS file
+#    No truncation -- FreqDist(...).items() keeps every unique five-gram.
 # ------------------------------------------------------------------
-def top_fivegram_frequencies(fivegrams: list[str], top_n: int = TOP_N_PER_FILE) -> dict[str, int]:
-    counts = Counter(fivegrams)
-    return dict(counts.most_common(top_n))
-
-
-# ------------------------------------------------------------------
-# 5. build the full row against the 10,000-column reference
-#    (FrequencyCSV.cpp equivalent)
-# ------------------------------------------------------------------
-def load_integrated_columns(path: str = INTEGRATED_FIVEGRAMS_FILE) -> list[str]:
-    """Parses integrate_file.txt lines of the form '<5gram>, <count>' and
-    returns just the ordered list of 5gram column names (same parsing rule
-    as FrequencyCSV.cpp: split on the LAST comma, since the 5gram itself
-    contains commas)."""
-    columns = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            last_comma = line.rfind(",")
-            if last_comma == -1:
-                continue
-            columns.append(line[:last_comma])
-    return columns
-
-
-def build_full_row(freqs: dict[str, int], integrated_columns: list[str]) -> dict[str, int]:
-    """One row: for every column in the 10,000-wide reference, this file's
-    count (0 if this file never produced that five-gram in its own top 50k)."""
-    return {col: freqs.get(col, 0) for col in integrated_columns}
+def fivegram_frequencies(fivegrams: list[str]) -> dict[str, int]:
+    return dict(Counter(fivegrams))
 
 
 # ------------------------------------------------------------------
-# 6. reduce to the model's trained 1000 columns, in the trained order
-#    (featureImportance.py's selection, applied at inference time)
+# 5. reduce directly to the model's trained ~1000 columns, in order
+#    (make_dataframe_k_for_one_folder_apk.py: looked up directly against
+#    the training CSV's own column names -- no separate larger
+#    intermediate reference set)
 # ------------------------------------------------------------------
 def load_top1000_columns(path: str = TOP1000_COLUMNS_FILE) -> list[str]:
     with open(path, "r", encoding="utf-8") as f:
@@ -232,21 +213,21 @@ def load_top1000_columns(path: str = TOP1000_COLUMNS_FILE) -> list[str]:
     return cols
 
 
-def reduce_to_top1000(full_row: dict[str, int], top1000_columns: list[str]) -> np.ndarray:
-    """
-    IMPORTANT: any column here that isn't in `full_row` (i.e. wasn't among
-    this file's own top-50k five-grams, or isn't in the 10k integrated
-    reference at all) is treated as 0 -- same as every other file that
-    doesn't contain that five-gram.
-    """
-    return np.array([full_row.get(col, 0) for col in top1000_columns], dtype=np.float32)
+def reduce_to_top1000(freqs: dict[str, int], top1000_columns: list[str]) -> np.ndarray:
+    """Any column here that this file simply never produced is 0 -- same
+    as make_dataframe_k_for_one_folder_apk.py's `each_dict.get(key, 0)`."""
+    return np.array([freqs.get(col, 0) for col in top1000_columns], dtype=np.float32)
 
 
 def extract_columns_from_top1000_csv(csv_path: str, out_json_path: str) -> None:
-    """One-time helper: pulls the ordered column list straight out of the
-    header row of fiveGram_matrix_top1000.csv (the file featureImportance.py
-    produced). Column order in that CSV IS the order CNN_for_Malware_Data.py
-    trained on (df.columns[2:]), so this is exactly what the model expects."""
+    """
+    LEGACY helper for the OLD model's fiveGram_matrix_top1000.csv format
+    (assumes a leading 'file', 'label' column pair before the features).
+    NOTE: this assumption was never verified against a real script either
+    -- if you ever need this path again, sanity-check it the same way
+    fit_and_save_scaler's assumptions were checked, rather than trusting
+    it blindly.
+    """
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.reader(f)
         header = next(reader)
@@ -257,15 +238,13 @@ def extract_columns_from_top1000_csv(csv_path: str, out_json_path: str) -> None:
 
 
 # ------------------------------------------------------------------
-# 7. one-time setup: fit + save the StandardScaler, AND extract the
+# 6. one-time setup: fit + save the StandardScaler, AND extract the
 #    matching column order, from the same training CSV
 # ------------------------------------------------------------------
 def fit_and_save_scaler(training_csv_path: str, scaler_out_path: str, columns_out_path: str) -> None:
     """
-    One-time setup for the new model. Reads a training feature CSV (e.g.
-    importance_1000.csv: 1000 five-gram feature columns + a trailing
-    `label` column, no `file` identifier column -- NOT the same layout as
-    the old fiveGram_matrix_top1000.csv / --extract-columns) and:
+    One-time setup. Reads a training feature CSV (e.g. importance_1000.csv:
+    1000 five-gram feature columns + a trailing `label` column) and:
 
       1. Fits + saves a StandardScaler on the feature columns.
       2. Saves those same columns' names, in the same order, to
@@ -275,17 +254,17 @@ def fit_and_save_scaler(training_csv_path: str, scaler_out_path: str, columns_ou
     scaler's fitted feature order and reduce_to_top1000()'s column order
     can never drift apart from each other.
 
-    IMPORTANT: this CSV's column headers use space-separated five-grams
-    ("16 6e 22 70 6e"), but the rest of the pipeline -- build_fivegrams()
-    and integrate_file.txt -- uses comma-separated ("16,6e,22,70,6e").
-    Without converting, every lookup in reduce_to_top1000() would silently
-    miss and the model would score an all-zero feature vector every time,
-    with no error to show for it. This function does that conversion.
+    Column names are used exactly as they appear in the CSV header --
+    space-separated ("16 6e 22 70 6e") -- which matches build_fivegrams()'
+    own format natively. (An earlier version of this function incorrectly
+    converted these to comma-separated, based on an assumption about the
+    pipeline that turned out to be wrong -- verified against the real
+    n_gram_k_for_one_folder_apk.py script, which also space-joins.)
     """
     df = pd.read_csv(training_csv_path)
     df = df.fillna(0)
 
-    feature_columns = [col.replace(" ", ",") for col in df.columns[:-1]]  # space -> comma
+    feature_columns = list(df.columns[:-1])
     X = df.iloc[:, :-1].values
 
     scaler = StandardScaler()
@@ -295,11 +274,11 @@ def fit_and_save_scaler(training_csv_path: str, scaler_out_path: str, columns_ou
 
     with open(columns_out_path, "w", encoding="utf-8") as f:
         json.dump(feature_columns, f)
-    print(f"[INFO] Saved {len(feature_columns)} column names (comma-format) -> {columns_out_path}")
+    print(f"[INFO] Saved {len(feature_columns)} column names -> {columns_out_path}")
 
 
 # ------------------------------------------------------------------
-# 8. Keras model inference
+# 7. Keras model inference
 # ------------------------------------------------------------------
 def classify_feature_vector(
     feature_vector: np.ndarray,
@@ -345,7 +324,6 @@ def classify_feature_vector(
 def classify_dex_file(
     dex_path: str,
     baksmali_jar: str = BAKSMALI_JAR,
-    integrated_columns_path: str = INTEGRATED_FIVEGRAMS_FILE,
     top1000_columns_path: str = TOP1000_COLUMNS_FILE,
     model_path: str = MODEL_BUNDLE_PATH,
     scaler_path: str = SCALER_PATH,
@@ -353,15 +331,19 @@ def classify_dex_file(
     extracted_dex_path = None
     try:
         input_path = dex_path
-        if Path(dex_path).suffix.lower() == ".apk":
-            print(f"[0/6] Extracting classes.dex from APK {dex_path} ...")
+        if zipfile.is_zipfile(dex_path):
+            # An APK is fundamentally a zip archive -- detecting by actual
+            # content rather than the .apk extension means a file whose
+            # extension was stripped or renamed (but is still functionally
+            # an APK) still gets classes.dex extracted correctly.
+            print(f"[0/5] Extracting classes.dex from APK-like archive {dex_path} ...")
             extracted_dex_path = extract_dex_from_apk(dex_path)
             input_path = extracted_dex_path
 
-        print(f"[1/6] Running baksmali dump on {input_path} ...")
+        print(f"[1/5] Running baksmali dump on {input_path} ...")
         dump_text = run_baksmali_dump(input_path, baksmali_jar)
 
-        print("[2/6] Extracting opcodes ...")
+        print("[2/5] Extracting opcodes (code_item section only) ...")
         opcodes = extract_opcodes(dump_text)
         print(f"      {len(opcodes)} opcodes extracted")
 
@@ -375,29 +357,24 @@ def classify_dex_file(
         if len(opcodes) < MIN_OPCODES:
             raise ValueError(
                 f"Only {len(opcodes)} opcodes extracted from {dex_path} -- "
-                "too few to classify. This usually means baksmali's output "
-                "format didn't match what extract_opcodes() expects, or the "
-                "file is corrupted/not a real dex."
+                "too few to classify. This usually means the dump had no "
+                "code_item section, or the file is corrupted/not a real dex."
             )
 
-        print("[3/6] Building five-grams ...")
+        print("[3/5] Building five-grams ...")
         fivegrams = build_fivegrams(opcodes)
         print(f"      {len(fivegrams)} five-gram instances")
 
-        print(f"[4/6] Counting top {TOP_N_PER_FILE:,} five-grams for this file ...")
-        freqs = top_fivegram_frequencies(fivegrams)
-        print(f"      {len(freqs)} unique five-grams kept")
+        print("[4/5] Counting five-gram frequencies for this file ...")
+        freqs = fivegram_frequencies(fivegrams)
+        print(f"      {len(freqs)} unique five-grams")
 
-        print("[5/6] Mapping against the 10,000-column integrated reference ...")
-        integrated_columns = load_integrated_columns(integrated_columns_path)
-        full_row = build_full_row(freqs, integrated_columns)
-
-        print("[5/6] Reducing to the model's trained 1000 columns ...")
+        print("[4/5] Reducing to the model's trained columns ...")
         top1000_columns = load_top1000_columns(top1000_columns_path)
-        feature_vector = reduce_to_top1000(full_row, top1000_columns)
+        feature_vector = reduce_to_top1000(freqs, top1000_columns)
 
         # If literally none of this file's five-grams matched anything in
-        # the 10k/1k reference sets, something's wrong (bad column file,
+        # the trained column set, something's wrong (bad column file,
         # opcode-extraction mismatch, etc.) -- a real sample, benign or
         # malicious, should virtually always share SOME five-grams with a
         # reference built from real training data. Same reasoning as the
@@ -406,13 +383,11 @@ def classify_dex_file(
         if not np.any(feature_vector):
             raise ValueError(
                 "Feature vector is entirely zero -- none of this file's "
-                "five-grams matched the reference columns. Check that "
-                "TOP1000_COLUMNS_FILE and INTEGRATED_FIVEGRAMS_FILE actually "
-                "correspond to this model, and that the comma-vs-space "
-                "column-name format lines up (see fit_and_save_scaler)."
+                "five-grams matched the trained column set. Check that "
+                "TOP1000_COLUMNS_FILE actually corresponds to this model."
             )
 
-        print("[6/6] Running Keras model ...")
+        print("[5/5] Running Keras model ...")
         pred_label, confidence, per_class = classify_feature_vector(feature_vector, model_path, scaler_path)
 
         print("\n================ RESULT ================")
@@ -440,7 +415,6 @@ def main():
     parser = argparse.ArgumentParser(description="Classify a single .dex or .apk file's malware family.")
     parser.add_argument("--dex", default=DEX_FILE_PATH, help="Path to the .dex or .apk file to classify")
     parser.add_argument("--baksmali-jar", default=BAKSMALI_PATH)
-    parser.add_argument("--integrated-columns", default=INTEGRATED_FIVEGRAMS_FILE)
     parser.add_argument("--top1000-columns", default=TOP1000_COLUMNS_FILE)
     parser.add_argument("--model", default=MODEL_BUNDLE_PATH)
     parser.add_argument("--scaler", default=SCALER_PATH)
@@ -453,7 +427,8 @@ def main():
 
     # one-time setup helpers
     parser.add_argument("--extract-columns", metavar="TOP1000_CSV",
-                         help="One-time: extract the ordered column list from fiveGram_matrix_top1000.csv")
+                         help="LEGACY (old model format only): extract the ordered column "
+                              "list from fiveGram_matrix_top1000.csv")
     parser.add_argument("--columns-out", metavar="OUT_JSON", default=TOP1000_COLUMNS_FILE,
                          help="Where to write the extracted column list (used with --extract-columns)")
     parser.add_argument("--fit-scaler", metavar="TRAINING_CSV",
@@ -481,7 +456,6 @@ def main():
         pred_label, confidence, per_class = classify_dex_file(
             dex_path=args.dex,
             baksmali_jar=args.baksmali_jar,
-            integrated_columns_path=args.integrated_columns,
             top1000_columns_path=args.top1000_columns,
             model_path=args.model,
             scaler_path=args.scaler,
